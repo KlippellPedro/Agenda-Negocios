@@ -1,0 +1,221 @@
+# ============================================================================
+#  AGENDA NEGÓCIOS — ambiente local de desenvolvimento
+#
+#  Sobe: 3x PostgreSQL (1 por serviço) + Redis + API Gateway + 3 microserviços.
+#  Cada banco roda automaticamente o schema.sql do seu serviço na 1ª inicialização.
+#
+#  Uso:
+#    cp .env.example .env
+#    docker compose up -d --build
+#
+#  Atenção: o schema.sql só roda quando o volume do banco está VAZIO (1ª vez).
+#  Mudou o schema? Recrie o banco:  docker compose down -v && docker compose up -d
+# ============================================================================
+name: agenda-negocios
+
+services:
+  # ==========================================================================
+  #  BANCOS DE DADOS  (um por serviço — DB-per-service)
+  # ==========================================================================
+  auth-db:
+    image: postgres:16-alpine
+    container_name: agenda-auth-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: auth_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+      - ./database/auth_service/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d auth_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [agenda-net]
+    restart: unless-stopped
+
+  booking-db:
+    image: postgres:16-alpine
+    container_name: agenda-booking-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: booking_db
+    ports:
+      - "5434:5432"
+    volumes:
+      - booking-db-data:/var/lib/postgresql/data
+      - ./database/booking_service/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d booking_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [agenda-net]
+    restart: unless-stopped
+
+  patient-db:
+    image: postgres:16-alpine
+    container_name: agenda-patient-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: patient_db
+    ports:
+      - "5435:5432"
+    volumes:
+      - patient-db-data:/var/lib/postgresql/data
+      - ./database/patient_service/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d patient_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [agenda-net]
+    restart: unless-stopped
+
+  # ==========================================================================
+  #  REDIS  (contadores de cota de IA + fila do chatbot/WhatsApp + rate limit)
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: agenda-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [agenda-net]
+    restart: unless-stopped
+
+  # ==========================================================================
+  #  MICROSERVIÇOS (modo BUILD/DEV — buildam a partir de backend/<serviço>)
+  #  Python: o command roda o Flask com hot-reload (--debug).
+  #  Node:   o estágio "dev" do Dockerfile roda `npm run dev` (tsx watch).
+  #  Produção: remova os `command:` de dev (os Dockerfiles já usam gunicorn /
+  #  node dist/index.js) e builde o Gateway sem `target: dev`.
+  # ==========================================================================
+
+  # ---- Auth Service (Python/Flask) — IdP único, assina o JWT --------------
+  auth-service:
+    build: ./backend/auth_service
+    container_name: agenda-auth-service
+    working_dir: /app
+    # DEV: Flask com hot-reload. Produção usa o gunicorn do Dockerfile (remova este command).
+    command: ["flask", "--app", "wsgi", "run", "--host", "0.0.0.0", "--port", "8000", "--debug"]
+    volumes:
+      - ./backend/auth_service:/app
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@auth-db:5432/auth_db
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}   # só Auth (assina) e Gateway (verifica) têm
+      JWT_ACCESS_TTL: "7200"       # 2 horas (token de login)
+      JWT_REFRESH_TTL: "1209600"   # 14 dias
+    depends_on:
+      auth-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    networks: [agenda-net]
+
+  # ---- Booking Service (Python/Flask) — confia nos headers do Gateway -----
+  booking-service:
+    build: ./backend/booking_service
+    container_name: agenda-booking-service
+    working_dir: /app
+    # DEV: Flask com hot-reload. Produção usa o gunicorn do Dockerfile (remova este command).
+    command: ["flask", "--app", "wsgi", "run", "--host", "0.0.0.0", "--port", "8000", "--debug"]
+    volumes:
+      - ./backend/booking_service:/app
+    environment:
+      # Conecta com a role NÃO-superusuária 'booking_app' para o RLS valer (postgres ignora RLS).
+      DATABASE_URL: postgresql://booking_app:booking_app_pw@booking-db:5432/booking_db
+      # NÃO precisa de JWT_SECRET: lê identidade/feature dos headers X-* do Gateway
+    depends_on:
+      booking-db:
+        condition: service_healthy
+    ports:
+      - "8002:8000"
+    networks: [agenda-net]
+
+  # ---- Patient Service (Python/Flask) — fichas + prescrições dinâmicas ----
+  patient-service:
+    build: ./backend/patient_service
+    container_name: agenda-patient-service
+    working_dir: /app
+    # DEV: Flask com hot-reload. Produção usa o gunicorn do Dockerfile (remova este command).
+    command: ["flask", "--app", "wsgi", "run", "--host", "0.0.0.0", "--port", "8000", "--debug"]
+    volumes:
+      - ./backend/patient_service:/app
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@patient-db:5432/patient_db
+    depends_on:
+      patient-db:
+        condition: service_healthy
+    ports:
+      - "8003:8000"
+    networks: [agenda-net]
+
+  # ---- API Gateway (Node.js/TS) — valida JWT e injeta headers X-* ---------
+  api-gateway:
+    build:
+      context: ./backend/api_gateway
+      target: dev          # o estágio "dev" do Dockerfile roda `npm run dev` (tsx watch)
+    container_name: agenda-api-gateway
+    working_dir: /app
+    volumes:
+      - ./backend/api_gateway:/app
+      - /app/node_modules  # volume anônimo: impede o host de sobrescrever o node_modules do container
+    environment:
+      PORT: "8080"
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      AUTH_SERVICE_URL: http://auth-service:8000
+      BOOKING_SERVICE_URL: http://booking-service:8000
+      PATIENT_SERVICE_URL: http://patient-service:8000
+      REDIS_URL: redis://redis:6379/0     # rate limiting
+    depends_on:
+      - auth-service
+      - booking-service
+      - patient-service
+    ports:
+      - "8080:8080"   # única porta exposta ao mundo; o resto fica atrás dela
+    networks: [agenda-net]
+
+  # ---- Chatbot-AI Service (Python) — ENTRA DEPOIS (webhook assíncrono) ----
+  # chatbot-service:
+  #   image: python:3.12-slim
+  #   container_name: agenda-chatbot-service
+  #   working_dir: /app
+  #   command: ["tail", "-f", "/dev/null"]
+  #   # build: ./backend/chatbot_service
+  #   volumes:
+  #     - ./backend/chatbot_service:/app
+  #   environment:
+  #     REDIS_URL: redis://redis:6379/0   # consome a fila de mensagens do WhatsApp
+  #     BOOKING_SERVICE_URL: http://booking-service:8000
+  #     PATIENT_SERVICE_URL: http://patient-service:8000
+  #   depends_on:
+  #     redis:
+  #       condition: service_healthy
+  #   networks: [agenda-net]
+
+# ============================================================================
+volumes:
+  auth-db-data:
+  booking-db-data:
+  patient-db-data:
+  redis-data:
+
+networks:
+  agenda-net:
+    driver: bridge

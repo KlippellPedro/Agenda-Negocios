@@ -1,0 +1,15 @@
+# --- Web ---
+Flask==3.1.0
+gunicorn==23.0.0
+
+# --- Banco (driver Postgres + ORM/Core) ---
+psycopg2-binary==2.9.10
+SQLAlchemy==2.0.36
+
+# --- Validação do campo `dados` (JSONB) contra o json_schema do template ---
+jsonschema==4.23.0
+
+# --- Utilidades ---
+python-dotenv==1.0.1
+
+# Obs: Patient NÃO precisa de PyJWT — confia nos headers X-* injetados pelo Gateway.

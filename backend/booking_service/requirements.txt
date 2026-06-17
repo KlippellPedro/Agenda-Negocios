@@ -1,0 +1,13 @@
+# --- Web ---
+Flask==3.1.0
+gunicorn==23.0.0
+
+# --- Banco (driver Postgres + ORM) ---
+psycopg2-binary==2.9.10
+SQLAlchemy==2.0.36
+Flask-SQLAlchemy==3.1.1
+
+# --- Utilidades ---
+python-dotenv==1.0.1
+
+# Obs: Booking NÃO precisa de PyJWT — confia nos headers X-* injetados pelo Gateway.
